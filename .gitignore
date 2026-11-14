@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.exe
+*.fwr
+*.ai.md
+*.ai.json
+forts_reports/
+build/
+dist/
+*.spec
