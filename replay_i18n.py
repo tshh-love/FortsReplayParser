@@ -13,6 +13,24 @@ def tr(message, *values):
 
 
 ENGLISH = {
+    '脚本来源': 'Script source',
+    '全部来源': 'All sources',
+    '按来源筛选需要 1.40 录像。': 'Source filtering requires a 1.40 replay.',
+    '按来源筛选时只能选择脚本事件。': 'Source filtering applies only to script events.',
+    '按来源筛选需要完整事件，请去掉 --max-events。': 'Source filtering requires all events. Remove --max-events.',
+    '- 所选脚本来源 `{0}`，共 {1} 条事件。': '- Selected script source `{0}`, {1} events.',
+    '1.40 的 raw_body_hex 从偏移 16 开始。message_tag_hex 保存 8 字节标记，算法未核实。同步校验按 1.39 的 17 类字段顺序展示。\n'
+    'script_source 是脚本消息末尾的来源标签，可能是回调名、Lua 路径或数字。script_source_in_options 表示标签与本局某个选项完全相同。来源标签不能证明实际调用者或作弊。':
+    'In 1.40, raw_body_hex starts at offset 16. message_tag_hex stores the 8-byte tag. Its algorithm is unverified. The 17 sync fields follow the 1.39 order.\n'
+    'script_source is the recorded label, such as a callback, Lua path or number. script_source_in_options indicates an exact match with a match option. The label cannot establish who called the function or whether anyone cheated.',
+    '同步帧序列有 {0} 处间隔异常。': 'Unexpected sync frame intervals: {0}.',
+    '- 地图 {0}，模式 {1}，版本 {2}，录像范围 {3} 至 {4}，跨度 {5:.2f} 秒。': '- Map {0}, mode {1}, version {2}, recording from {3} to {4} ({5:.2f} seconds).',
+    '- 最后同步帧 {0}，最后记录的帧边界 {1}，文件头结束帧 {2}。': '- Last sync frame {0}, last recorded tick boundary {1}, end frame in header {2}.',
+    '- 8 字节消息标记有 {0} 条非零、{1} 条全零。算法未核实，未进行摘要验证。': '- 8-byte message tags: {0} nonzero, {1} all zero. The algorithm is unconfirmed, so no digest verification was performed.',
+    '来源标签来自录像。与本局选项匹配的编号可用于核对模组，标签本身不能证明实际调用者或作弊。': 'Source labels come from replay messages. Matching option IDs can help identify mods. A label alone cannot establish who made the call or whether anyone cheated.',
+    '| 记录中的发送方 | 函数 | 来源标签 | 匹配本局选项 | 条数 |': '| Recorded sender | Function | Source label | Matches option | Count |',
+    '是': 'Yes',
+    '，来源标签 `{0}`': ', source label `{0}`',
     '尝试开火': 'Attempt fire',
     '开火': 'Fire',
     '建造支撑杆': 'Build strut',
@@ -120,7 +138,7 @@ ENGLISH = {
     '未找到 Forts 弹种清单。请使用播放该录像时用 \\data_dump 导出的文件。': 'No Forts projectile catalog found. Use the file exported with \\data_dump while playing this replay.',
     '弹种表未通过本场 AEU 交叉核对。请确认在这份回放中重新执行 \\data_dump。': 'The catalog failed the AEU cross-check for this replay. Run \\data_dump again while playing this replay.',
     '不完整的录像文件。': 'The replay file is incomplete.',
-    '不支持的录像格式 {0}；目前支持 1383 和 1390。': 'Unsupported replay format {0}. Supported formats are 1383 and 1390.',
+    '不支持的录像格式 {0}；目前支持 1383、1390 和 1400。': 'Unsupported replay format {0}. Supported formats are 1383, 1390 and 1400.',
     '不正确的录像文件头长度。': 'Invalid replay header length.',
     '录像文件头不完整。': 'The replay header is incomplete.',
     '朝右': 'Right',
@@ -298,7 +316,7 @@ ENGLISH = {
     '清空': 'Clear',
     '要塞（可多选）': 'Forts (multiple selection)',
     '事件（可多选）': 'Events (multiple selection)',
-    '支持 Forts v1.38.2 / v1.39.0': 'Supports Forts v1.38.2 and v1.39.0',
+    '支持 Forts v1.38.2 / v1.39.0 / v1.40.0': 'Supports Forts v1.38.2 / v1.39.0 / v1.40.0',
     '正在解析 {0}/{1}：{2}': 'Parsing {0}/{1}: {2}',
     '{0}：{1}': '{0}: {1}',
     '当前已选 {0}/{1} 座要塞，{2}/{3} 类事件。': 'Selected {0}/{1} forts and {2}/{3} event groups.',

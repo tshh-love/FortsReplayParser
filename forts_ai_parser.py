@@ -14,8 +14,8 @@ import sys
 from replay_i18n import language, tr
 
 MIB = 1 << 20
-APP_VERSION = "1.0.0"
-VERSIONS = {1383: "1.38.2", 1390: "1.39.0"}
+APP_VERSION = "1.1.0"
+VERSIONS = {1383: "1.38.2", 1390: "1.39.0", 1400: "1.40.0"}
 SCHEMA = "forts-ai-replay/1"
 COMMANDS = {
     0xc7: (33, "fire_attempt", "I24:device B28:facing f29:angle"),
@@ -91,6 +91,24 @@ FIELD_HELP = (
     "摘要匹配不证明操作合法。\n"
     "JSON raw_body_hex 保留新增事件的消息体字节（从偏移 24 开始），便于继续核对未知字段。"
 )
+HELP1400 = (
+    "1.40 的 raw_body_hex 从偏移 16 开始。message_tag_hex 保存 8 字节标记，算法未核实。"
+    "同步校验按 1.39 的 17 类字段顺序展示。\n"
+    "script_source 是脚本消息末尾的来源标签，可能是回调名、Lua 路径或数字。"
+    "script_source_in_options 表示标签与本局某个选项完全相同。来源标签不能证明实际调用者或作弊。"
+)
+
+
+def field_help(version=None):
+    help_text = tr(FIELD_HELP)
+    if version == 1400:
+        # The final two legacy lines describe the 1390 MD5 and body offset.
+        help_text = "\n".join(help_text.splitlines()[:-2])
+    if version in (None, 1400):
+        help_text += "\n" + tr(HELP1400)
+    return help_text
+
+
 GROUPS = {
     "skill":"开技能（指挥官）", "fire":"开火", "repair":"维修", "build":"建造与升降级",
     "remove":"拆除", "control":"门、护盾、传送门与弹药", "device":"设备出现或消失",
@@ -153,7 +171,7 @@ class Reader:
             raise FormatError(f"bad marker at {self.pos-4}")
 
 def header(b, v):
-    shift = 22 if v == 1390 else 0
+    shift = 22 if v in (1390, 1400) else 0
     flag = get(b, 0x33a + shift, "B")
     if flag not in (0, 1):
         raise FormatError("unknown ranked flag")
@@ -162,12 +180,16 @@ def header(b, v):
     opts = [r.string() for _ in range(r.count(256))]
     map_path, _ = r.string(), r.string()
     _zero, dlc, sandbox, multiplayer, _unknown, difficulty, recorder, team = r.read("IIBBBIIi")
+    if v == 1400:
+        r.take(8)  # Additional match identifier. Do not export lobby IDs.
     players = []
     for _ in range(r.count(32)):
         slot, pid, pteam = r.read("IIi")
         name = r.take(32).decode("utf-16-le", "replace").split("\0")[0]
         r.take(53)
-        if r.read("i") not in (-3, pteam):
+        trailing_team = r.read("i")
+        # A recording spectator may have a different, positive trailing team.
+        if trailing_team not in (-3, pteam) and not (v == 1400 and pteam == -3 and trailing_team > 0):
             raise FormatError("bad player entry")
         players.append(dict(id=pid, slot=slot, team=pteam, side=pteam % 100 if pteam > 0 else None, name=name, recorder=pid == recorder))
     r.mark(0xa1a1a1a1)
@@ -193,10 +215,16 @@ def header(b, v):
         else:
             break
     frames = get(b, 5)
-    return dict(format_version=v, game_version=VERSIONS[v], frames=frames, seconds=frames/25,
+    timing = {}
+    if v == 1400:
+        start = get(b, 9)
+        if start > frames:
+            raise FormatError("invalid replay frame range")
+        timing = dict(start_frame=start, start_seconds=start/25, recorded_seconds=(frames-start)/25)
+    return dict(**timing, format_version=v, game_version=VERSIONS[v], frames=frames, seconds=frames/25,
                 map=map_path, ranked=bool(flag), options=opts, players=players, ai=ai,
                 commanders=commanders, multiplayer=bool(multiplayer), sandbox=bool(sandbox),
-                recorder_team=team, recorded_at=(b[29:44].decode("ascii", "replace") if v==1390 else None))
+                recorder_team=team, recorded_at=(b[29:44].decode("ascii", "replace") if v in (1390, 1400) else None))
 
 def replay_blocks(src):
     total = 0
@@ -313,7 +341,7 @@ def world_items(p, end, version):
             tail = r.take(extra)
             if tail[5:9] != b"0000":
                 raise FormatError("bad extended node")
-            if version == 1390:
+            if version in (1390, 1400):
                 projectile_id = get(tail, 1)
                 weapon = get(tail, 21)
                 if all(math.isfinite(c) for c in xy):
@@ -342,7 +370,7 @@ def world_items(p, end, version):
                     raise FormatError("invalid device header")
                 weapon = get(p, items.pos) == 0xf1f1f1f1
                 if weapon:
-                    items.take((384 if version==1390 else 380)-172)
+                    items.take((384 if version in (1390, 1400) else 380)-172)
                     for width in (24,9,9):
                         items.take(items.read()*width)
                 devices[did] = dict(device=did, name=name, team=team, type_id=type_id,
@@ -410,6 +438,21 @@ def apply_projectile_catalog(report, path):
     evidence["type_names"] = {i:names[i] for i in sorted({r["type_id"] for r in evidence["observations"]}) if i in names}
     return report
 
+def script_source_fields(field, options):
+    # 1400 appends a fixed-width label. Keep it separate from the numeric sender.
+    label = field.split(b"\0", 1)[0].decode("utf-8", "replace")
+    if not label:
+        kind = "empty"
+    elif label.isascii() and label.isdigit():
+        kind = "numeric"
+    elif label.lower().endswith(".lua"):
+        kind = "lua_path"
+    else:
+        kind = "label"
+    return dict(script_source=label, script_source_kind=kind,
+                script_source_in_options=bool(label and label in options))
+
+
 def analyze(path, max_events=None, max_cursors=None):
     with path.open("rb") as f:
         fixed = f.read(17)
@@ -417,7 +460,7 @@ def analyze(path, max_events=None, max_cursors=None):
             raise FormatError(tr('不完整的录像文件。'))
         v = get(fixed,0)
         if v not in VERSIONS:
-            raise FormatError(tr('不支持的录像格式 {0}；目前支持 1383 和 1390。', v))
+            raise FormatError(tr('不支持的录像格式 {0}；目前支持 1383、1390 和 1400。', v))
         hsize = get(fixed,13)
         if not 0x570 <= hsize <= 4*MIB:
             raise FormatError(tr('不正确的录像文件头长度。'))
@@ -429,9 +472,9 @@ def analyze(path, max_events=None, max_cursors=None):
 
 def decode(f, match, filename, max_events, max_cursors):
     v = match["format_version"]
-    delta, din = (4,3) if v==1390 else (0,0)
+    delta, din = (4,3) if v in (1390, 1400) else (0,0)
     commands = {k+delta:(k, *row) for k,row in COMMANDS.items()}
-    if v == 1390:
+    if v in (1390, 1400):
         commands.update({t:(None, *row) for t,row in NATIVE1390_COMMANDS.items()})
     frame, blocks, snapshot_count = -1, 0, 0
     ptr = []
@@ -446,6 +489,8 @@ def decode(f, match, filename, max_events, max_cursors):
     complete = True
     devices, previous, device_types = {}, None, {}
     seen_sync, last_fire = 0, None
+    last_boundary = last_sync = None
+    sync_gaps = 0
     snapshot_errors = Counter()
     message_digests = Counter()
     changes_total, state_total = 0, 0
@@ -470,13 +515,13 @@ def decode(f, match, filename, max_events, max_cursors):
         return team if team is not None and team>0 else None
 
     def event(kind, **fields):
-        if v == 1390:
-            fields.update(record_type=f"0x{p[0]:02x}", raw_body_hex=p[24:].hex())
-            if p[0] in NATIVE1390_NAMES:
-                fields["native_message"] = NATIVE1390_NAMES[p[0]]
-            fields["message_digest_status"] = (
-                "absent_zero" if p[1:17]==bytes(16) else
-                "match" if p[1:17]==hashlib.md5(p[17:]).digest() else "mismatch")
+        if v in (1390, 1400):
+            fields.update(record_type=code, raw_body_hex=p[24:].hex())
+            if t in NATIVE1390_NAMES:
+                fields["native_message"] = NATIVE1390_NAMES[t]
+            fields["message_digest_status"] = digest_status
+            if v == 1400:
+                fields["message_tag_hex"] = raw[1:9].hex()
             if "facing" in fields:
                 fields["facing_label"] = tr('朝右') if fields["facing"] else tr('朝左')
         if "angle" in fields:
@@ -512,30 +557,55 @@ def decode(f, match, filename, max_events, max_cursors):
     try:
         for data in replay_blocks(f):
             blocks += 1
-            for p in records(data):
-                t = p[0]
+            for raw in records(data):
+                t = raw[0]
                 code = f"0x{t:02x}"
                 types[code] += 1
-                if v == 1390:
+                p = raw
+                if v == 1400:
+                    # The 8-byte tag replaces the old 16-byte field. Align the
+                    # shared decoders to 1390 offsets, never hash this padded view.
+                    digest_status = ("too_short" if len(raw) < 9 else
+                                     "absent_zero" if raw[1:9] == bytes(8) else "unverified")
+                    message_digests[digest_status] += 1
+                    if len(raw) < 16 or (raw[9] != t and not (t in (0x95, 0x96, 0x98) and raw[9] == t-1)):
+                        invalid[code] += 1
+                        continue
+                    p = b"".join((raw[:9], bytes(8), memoryview(raw)[9:]))
+                elif v == 1390:
                     digest_status = ("too_short" if len(p)<17 else
                                      "absent_zero" if p[1:17]==bytes(16) else
                                      "match" if p[1:17]==hashlib.md5(p[17:]).digest() else "mismatch")
                     message_digests[digest_status] += 1
                 try:
-                    if t == 0xc0+delta:
+                    if v == 1400 and t == 0xc2:
+                        if len(raw) != 20:
+                            raise FormatError("invalid tick boundary")
+                        last_boundary = get(raw,16)
+                    elif t == 0xc0+delta:
                         if len(p) != 164 or p[17] != t:
                             raise FormatError("invalid sync")
                         frame = get(p,24)
+                        if v == 1400:
+                            expected = last_sync+2 if last_sync is not None else (match["start_frame"]+1)//2*2
+                            if frame != expected:
+                                sync_gaps += 1
+                            last_sync = frame
                         seen_sync += 1
-                        if v == 1390 and (max_events is None or len(sync_records) < max_events):
+                        if v in (1390, 1400) and (max_events is None or len(sync_records) < max_events):
                             sync_records.append(dict(**point(frame),
                                 values={name:f"0x{get(p,28+8*i,'Q'):016x}"
                                         for i,name in enumerate(SYNC1390_FIELDS)}))
                     elif t == 0xe1+delta:
                         snapshot_count += 1
-                        snap_time = dict(frame=max(frame,1), seconds=max(frame,1)/25)
                         try:
+                            snap_frame = get(raw,28) if v == 1400 else max(frame,1)
+                            if v == 1400 and not match["start_frame"] <= snap_frame <= match["frames"]:
+                                raise FormatError("snapshot outside recording")
+                            snap_time = dict(frame=snap_frame, seconds=snap_frame/25)
                             state, winner, end, sightings = snapshot(p,v)
+                            if v == 1400 and frame < 0:
+                                frame = snap_frame
                         except (FormatError, struct.error) as exc:
                             snapshot_errors[tr('状态快照')] += 1
                             continue
@@ -595,7 +665,7 @@ def decode(f, match, filename, max_events, max_cursors):
                         fort_cursors.setdefault(fort,Counter())[pid] += 1
                         if max_cursors is None or len(ptr) < max_cursors:
                             ptr.append(dict(**point(frame), player=pid, fort_team=fort, x=x, y=y))
-                    elif t == 0x92+din or (v == 1390 and t == 0x94 and len(p)==53 and p[17]==t):
+                    elif t == 0x92+din or (v in (1390, 1400) and t == 0x94 and len(p)==53 and p[17]==t):
                         if len(p)!=53 or p[17] not in (t,t-1):
                             raise FormatError("invalid hover")
                         a,b,did = get(p,28,"HHI")
@@ -613,7 +683,7 @@ def decode(f, match, filename, max_events, max_cursors):
                             raise FormatError("invalid aim")
                         x,y = get(p,28,"ff")
                         event("aim", player=get(p,20), x=x, y=y)
-                    elif v == 1390 and t == 0x96:
+                    elif v in (1390, 1400) and t == 0x96:
                         if len(p)!=63 or p[17] not in (t,t-1):
                             raise FormatError("invalid extrusion state")
                         event("extrusion", player=get(p,20),
@@ -635,7 +705,7 @@ def decode(f, match, filename, max_events, max_cursors):
                             continue
                         if kind=="fire_attempt":
                             last_fire=sig
-                        if v == 1390 and kind=="fire":
+                        if v in (1390, 1400) and kind=="fire":
                             values.update(facing=p[32], aim_t=values["power"], x=get(p,41,"f"),
                                           y=get(p,45,"f"), autofire=p[49], unknown_byte_50=p[50])
                         if k in TEAM_COMMANDS:
@@ -650,18 +720,19 @@ def decode(f, match, filename, max_events, max_cursors):
                         else:
                             event(kind, source="command", player=pid, **{("source_code" if key=="source" else key):value for key,value in values.items()})
                     elif t == 0xe6+delta:
-                        if len(p)!=344 or p[17]!=t:
+                        if len(raw) != (400 if v == 1400 else 344) or p[17]!=t:
                             raise FormatError("invalid script call")
                         name, sep_name, _ = p[24:152].partition(b"\0")
                         args, sep_args, _ = p[152:344].partition(b"\0")
                         if not name or not sep_name or not sep_args or any(
-                                not 32<=b<=126 for field in (name,args) for b in field):
+                                not 32<=b<=126 for b in name) or (v != 1400 and any(not 32<=b<=126 for b in args)):
                             raise FormatError("invalid script call text")
                         sender = get(p,20)
                         origin = "game" if sender==0 else "player" if sender in roster else "unknown_sender"
                         event("script", source="script", player=sender, script_sender_id=sender,
                               script_origin=origin, function=name.decode("ascii"),
-                              argument_text=args.decode("ascii"), record_type=code)
+                              argument_text=args.decode("utf-8", "replace"), record_type=code,
+                              **(script_source_fields(raw[336:400], match["options"]) if v == 1400 else {}))
                     elif t not in (0xbe+delta,0x97+din,0xe2+delta,0xc5+delta,0xc6+delta):
                         unknown[code] += 1
                 except (FormatError, struct.error):
@@ -669,7 +740,17 @@ def decode(f, match, filename, max_events, max_cursors):
     except (FormatError, struct.error, lzma.LZMAError) as exc:
         complete = False
         warnings.append(tr('录像读取中途停止：{0}', exc))
-    if not seen_sync or frame not in (match["frames"],match["frames"]-1):
+    coverage = {}
+    if v == 1400:
+        coverage = dict(last_tick_boundary=last_boundary, last_sync_frame=last_sync,
+                        sync_discontinuities=sync_gaps)
+        if sync_gaps:
+            complete = False
+            warnings.append(tr('同步帧序列有 {0} 处间隔异常。', sync_gaps))
+    # A final tick may be announced without a checksum for that exact frame.
+    at_boundary = (v == 1400 and last_boundary == match["frames"] and
+                   last_sync == last_boundary-2 and types["0xc2"] == seen_sync)
+    if not seen_sync or (frame not in (match["frames"],match["frames"]-1) and not at_boundary):
         complete = False
         warnings.append(tr('帧计数不完整：最后读到 {0}，文件头为 {1}。', frame, match['frames']))
     if not blocks or not (seen_sync or snapshot_count):
@@ -678,7 +759,7 @@ def decode(f, match, filename, max_events, max_cursors):
         warnings.append(tr('部分已知类型未能解码，详见 invalid_record_types。'))
     if message_digests["mismatch"]:
         warnings.append(tr('{0} 条记录的消息摘要不匹配；应复核文件及格式，不能单凭此判定作弊。', message_digests['mismatch']))
-    if v == 1390 and len(sync_records) < seen_sync:
+    if v in (1390, 1400) and len(sync_records) < seen_sync:
         warnings.append(tr('同步校验记录受 --max-events 限制：保留 {0}/{1} 条。', len(sync_records), seen_sync))
     for kind,n in snapshot_errors.items():
         warnings.append(tr('{0} 个{1}未能解码。', n, kind))
@@ -691,17 +772,18 @@ def decode(f, match, filename, max_events, max_cursors):
             e["build_type_name"] = device_types.get(e["build_type_id"])
     cursor_status = "recorded" if pointers else "unknown" if not complete or invalid.get(f"0x{0x95+din:02x}") else "not_recorded"
     return dict(schema=SCHEMA, file=filename, match=match, result=ranked_result or result, notes=[tr(note) for note in NOTES],
-                field_help=tr(FIELD_HELP).splitlines(),
+                field_help=field_help(v).splitlines(),
                 synchronization=dict(
-                    scope="whole_replay", semantics_version=1390 if v==1390 else None,
-                    categories=list(SYNC1390_FIELDS) if v==1390 else [],
+                    scope="whole_replay", semantics_version=1390 if v in (1390, 1400) else None,
+                    categories=list(SYNC1390_FIELDS) if v in (1390, 1400) else [],
                     total_records=seen_sync, retained_records=len(sync_records), records=sync_records,
                     explanation=tr('状态校验值，按无符号 64 位十六进制保存；不是 API 调用次数，不能单独判定作弊。')),
-                integrity=dict(complete=complete, blocks=blocks, last_frame=max(frame,0), warnings=warnings,
+                integrity=dict(**coverage, complete=complete, blocks=blocks, last_frame=max(frame,0), warnings=warnings,
                                record_types=dict(sorted(types.items())), undecoded_record_types=dict(sorted(unknown.items())),
                                invalid_record_types=dict(sorted(invalid.items())), snapshot_count=snapshot_count,
-                               message_digests=dict(algorithm="MD5", digest_offset=1, digest_size=16, content_offset=17,
-                                   semantics_verified=v==1390, counts=dict(message_digests))),
+                               message_digests=dict(algorithm=None if v == 1400 else "MD5", digest_offset=1,
+                                   digest_size=8 if v == 1400 else 16, content_offset=None if v == 1400 else 17,
+                                   semantics_verified=v == 1390, counts=dict(message_digests))),
                 cursor=dict(status=cursor_status, count=sum(pointers.values()), count_by_player=dict(pointers),
                             positions=ptr, coordinate_system="world; y increases downward"),
                 action_counts=dict(count), events=events, snapshots=states, device_changes=changes,
@@ -713,7 +795,15 @@ def decode(f, match, filename, max_events, max_cursors):
                             device_changes=fort_changes[t]) for t in sorted(forts,key=lambda t:(t%100,t))],
                 unassigned_event_count=sum(fort_counts.get(None,{}).values()))
 
-def filter_report(a, teams=None, groups=None):
+def filter_report(a, teams=None, groups=None, script_source=None):
+    if script_source is not None:
+        if a["match"]["format_version"] != 1400:
+            raise FormatError(tr('按来源筛选需要 1.40 录像。'))
+        if groups is not None and set(groups) != {"script"}:
+            raise FormatError(tr('按来源筛选时只能选择脚本事件。'))
+        if len(a["events"]) < sum(a["action_counts"].values()):
+            raise FormatError(tr('按来源筛选需要完整事件，请去掉 --max-events。'))
+        groups = {"script"}
     if teams is None and groups is None:
         return a
     forts = [f for f in a["forts"] if teams is None or f["team"] in teams]
@@ -761,6 +851,12 @@ def filter_report(a, teams=None, groups=None):
                                     players=[p for p in s["players"] if allowed(p["team"])])
                                for s in scoped["snapshots"]]
         scoped["notes"] = a["notes"]+[tr('无法归属要塞的事件不并入所选要塞。胜负与解析完整性仍是整局信息。')]
+    if script_source is not None:
+        scoped["filters"]["script_source"] = script_source
+        scoped["events"] = [e for e in scoped["events"] if e["script_source"] == script_source]
+        scoped["action_counts"] = {"script":len(scoped["events"])}
+        by_team = Counter(e["fort_team"] for e in scoped["events"])
+        scoped["forts"] = [dict(f, action_counts={"script":by_team[f["team"]]}) for f in forts]
     projectiles = a["projectiles"]
     observations = [r for r in projectiles["observations"] if allowed(r["team"])] if selected("projectile") else []
     scoped["projectiles"] = dict(projectiles,observations=observations,
@@ -795,16 +891,27 @@ def render(a, limit=None):
     map_name = m["map"].replace(chr(92),"/").split("/")[-1].rsplit(".",1)[0]
     mode = tr('排位') if m["ranked"] else tr('沙盒') if m["sandbox"] else tr('人机对局') if len(m["players"])==1 and m["ai"] else tr('多人') if m["multiplayer"] else tr('单人')
     status = {"recorded":tr('已记录'), "not_recorded":tr('未记录'), "unknown":tr('无法确认'), "filtered_out":tr('已筛除')}[cur["status"]]
-    lines = [tr('# Forts 录像解析'), "", tr('- 文件：{0}', safe_text(a['file'])),
-             tr('- 地图：{0}；模式：{1}；版本：{2}；时长：{3:.2f} 秒', safe_text(map_name), mode, m['game_version'], m['seconds']),
+    modern = m["format_version"] == 1400
+    if modern:
+        info = tr('- 地图 {0}，模式 {1}，版本 {2}，录像范围 {3} 至 {4}，跨度 {5:.2f} 秒。',
+                  safe_text(map_name), mode, m["game_version"], time_label(m["start_seconds"]),
+                  time_label(m["seconds"]), m["recorded_seconds"])
+    else:
+        info = tr('- 地图：{0}；模式：{1}；版本：{2}；时长：{3:.2f} 秒', safe_text(map_name), mode, m['game_version'], m['seconds'])
+    lines = [tr('# Forts 录像解析'), "", tr('- 文件：{0}', safe_text(a['file'])), info,
              tr('- 光标：{0}，共 {1} 条位置记录。', status, cur['count']),
              tr('- 状态快照：成功读取 {0}/{1} 份。', a['decoded_snapshot_count'], integrity['snapshot_count']),
              tr('- 回放数据：') + (tr('已读到预期末帧。') if integrity["complete"] else tr('读取不完整。'))]
+    if modern:
+        lines.append(tr('- 最后同步帧 {0}，最后记录的帧边界 {1}，文件头结束帧 {2}。',
+                        integrity["last_sync_frame"], integrity["last_tick_boundary"], m["frames"]))
     scope = a.get("filters",{})
     if scope.get("fort_teams") is not None:
         lines.append(tr('- 所选要塞：{0}。整局有 {1} 条事件无法归属，未纳入筛选。', tr('、').join(map(str,scope['fort_teams'])), a['unassigned_event_count']))
     if scope.get("event_groups") is not None:
         lines.append(tr('- 所选事件：') + (tr('、').join(tr(GROUPS[g]) for g in scope["event_groups"]) or tr('无')))
+    if "script_source" in scope:
+        lines.append(tr('- 所选脚本来源 `{0}`，共 {1} 条事件。', safe_text(scope["script_source"]) or "—", len(a["events"])))
     if r := a["result"]:
         from_ = tr('快照首次显示该结果') if r["source"]=="snapshot" else tr('排位结果记录')
         lines += [tr('- 胜负：第 {0} 方胜；{1}于 {2}。', r['winner_side'], from_, time_label(r['seconds']))]
@@ -826,23 +933,36 @@ def render(a, limit=None):
         lines += [tr('- 解析提示：{0}', safe_text(warn))]
     if integrity["undecoded_record_types"]:
         lines += [tr('- 未解释的记录类型：') + tr('、').join(f"{k} × {v}" for k,v in integrity["undecoded_record_types"].items()) + tr('。')]
-    if m["format_version"] == 1390:
+    if m["format_version"] in (1390, 1400):
         sync = a["synchronization"]
         lines += [tr('- 同步校验：JSON 保存 {0}/{1} 条、17 类状态校验值（整局数据）。', sync['retained_records'], sync['total_records'])]
         digest = integrity["message_digests"]["counts"]
-        lines += [tr('- 消息摘要：MD5 匹配 {0} 条，不匹配 {1} 条，全零 {2} 条。摘要匹配不代表操作合法。', digest.get('match',0), digest.get('mismatch',0), digest.get('absent_zero',0))]
+        if modern:
+            lines += [tr('- 8 字节消息标记有 {0} 条非零、{1} 条全零。算法未核实，未进行摘要验证。',
+                         digest.get("unverified",0), digest.get("absent_zero",0))]
+        else:
+            lines += [tr('- 消息摘要：MD5 匹配 {0} 条，不匹配 {1} 条，全零 {2} 条。摘要匹配不代表操作合法。', digest.get('match',0), digest.get('mismatch',0), digest.get('absent_zero',0))]
 
     events = a["events"]
-    script_counts = Counter((e["script_origin"],e["script_sender_id"],e["function"])
+    script_counts = Counter((e["script_origin"],e["script_sender_id"],e["function"],e.get("script_source",""))
                             for e in events if e["kind"]=="script")
     if script_counts:
         lines += ["", tr('## 脚本事件汇总'), "",
                   tr('按录像的发送方字段统计。游戏回调可能由界面操作触发；玩家发送的事件也可能是正常模组功能。'),
-                  "", tr('| 记录中的发送方 | 函数 | 条数 |'), "|---|---|---:|"]
-        for (origin, pid, name), n in sorted(script_counts.items(),
-                key=lambda kv:(kv[0][0]!="player",kv[0][1],kv[0][2])):
+                  ""]
+        if modern:
+            lines += [tr('来源标签来自录像。与本局选项匹配的编号可用于核对模组，标签本身不能证明实际调用者或作弊。'),
+                      "", tr('| 记录中的发送方 | 函数 | 来源标签 | 匹配本局选项 | 条数 |'), "|---|---|---|---|---:|"]
+        else:
+            lines += [tr('| 记录中的发送方 | 函数 | 条数 |'), "|---|---|---:|"]
+        for (origin, pid, name, label), n in sorted(script_counts.items(),
+                key=lambda kv:(kv[0][0]!="player",kv[0][1:])):
             sender = tr('游戏（0）') if origin=="game" else f"P{pid}" if origin=="player" else tr('未知编号 {0}', pid)
-            lines.append(f"| {sender} | `{safe_text(name)}` | {n} |")
+            extra = ""
+            if modern:
+                matched = tr('是') if label and label in m["options"] else "—"
+                extra = f" `{safe_text(label) or '—'}` | {matched} |"
+            lines.append(f"| {sender} | `{safe_text(name)}` |{extra} {n} |")
     changes = a["device_changes"]
     rows = []
     field_names = {"device":tr('设备编号'), "device_name":tr('设备'), "node":tr('节点'), "node_a":tr('节点 A'), "node_b":tr('节点 B'),
@@ -863,6 +983,8 @@ def render(a, limit=None):
             name = e["function"]
             label = tr(SCRIPT_LABELS.get(name,"脚本调用"))
             description = tr('`{0}`；参数：{1}', safe_text(name), safe_text(e['argument_text']) or tr('无'))
+            if modern:
+                description += tr('，来源标签 `{0}`', safe_text(e["script_source"]) or "—")
             evidence = {"game":tr('录像：游戏发送'), "player":tr('录像：玩家发送'),
                         "unknown_sender":tr('录像：发送方未识别')}[e["script_origin"]]
             if e["script_origin"]=="unknown_sender":
@@ -1095,7 +1217,7 @@ def gui(initial_files=()):
     from contextvars import copy_context
     from tkinter import filedialog, messagebox, ttk
     root = tk.Tk()
-    root.title(tr('Forts 录像解析器'))
+    root.title(tr('Forts 录像解析器') + ' ' + APP_VERSION)
     root.geometry("1050x780")
     root.minsize(690,535)
     base = ttk.Frame(root,padding=20)
@@ -1110,6 +1232,15 @@ def gui(initial_files=()):
     files_box=ttk.Combobox(filters,state="disabled")
     files_box.grid(row=0,column=1,sticky="ew")
     filters.columnconfigure(1,weight=1)
+    source_label=ttk.Label(filters,text=tr('脚本来源'))
+    source_box=ttk.Combobox(filters,state="readonly")
+    source_values=[]
+    def select_source(_=None):
+        if source_box.current()>0:
+            event_box.selection_clear(0,"end")
+            event_box.selection_set(group_ids.index("script"))
+        update_report()
+    source_box.bind("<<ComboboxSelected>>",select_source)
     choices=ttk.Frame(base)
     choices.pack(fill="x",pady=(8,0))
     for col in (0,1):
@@ -1143,7 +1274,7 @@ def gui(initial_files=()):
     group_ids=list(GROUPS)
     event_box.insert("end",*(tr(label) for label in GROUPS.values()))
     event_box.selection_set(0,"end")
-    status=tk.StringVar(value=tr('支持 Forts v1.38.2 / v1.39.0'))
+    status=tk.StringVar(value=tr('支持 Forts v1.38.2 / v1.39.0 / v1.40.0'))
     ttk.Label(base,textvariable=status,wraplength=850).pack(anchor="w",pady=8)
     content=ttk.Frame(base)
     content.pack(fill="both",expand=True)
@@ -1185,7 +1316,13 @@ def gui(initial_files=()):
         group_idxs=event_box.curselection()
         teams=None if len(fort_idxs)==len(current_forts) else {current_forts[i]["team"] for i in fort_idxs}
         groups=None if len(group_idxs)==len(group_ids) else {group_ids[i] for i in group_idxs}
-        active=filter_report(base_report,teams,groups)
+        source=None
+        if source_box.current()>0:
+            if groups=={"script"}:
+                source=source_values[source_box.current()-1]
+            else:
+                source_box.current(0)
+        active=filter_report(base_report,teams,groups,source)
         last_report=render(active)
         show(last_report)
         status.set(tr('当前已选 {0}/{1} 座要塞，{2}/{3} 类事件。', len(fort_idxs), len(current_forts), len(group_idxs), len(group_ids)))
@@ -1195,6 +1332,15 @@ def gui(initial_files=()):
         if idx<0:
             return
         current_forts=reports[idx]["forts"]
+        source_values[:]=sorted({e["script_source"] for e in reports[idx]["events"] if "script_source" in e})
+        source_box.config(values=[tr("全部来源")]+[safe_text(x) or "—" for x in source_values])
+        source_box.current(0)
+        if source_values:
+            source_label.grid(row=1,column=0,sticky="w",padx=(0,8),pady=(6,0))
+            source_box.grid(row=1,column=1,sticky="ew",pady=(6,0))
+        else:
+            source_label.grid_remove()
+            source_box.grid_remove()
         labels=[]
         for fort in current_forts:
             names=tr('、').join(safe_text(p["name"] or f"P{p['id']}") for p in fort["players"])
@@ -1241,6 +1387,9 @@ def gui(initial_files=()):
         copy.config(state="disabled")
         export.config(state="disabled")
         files_box.set("")
+        source_label.grid_remove()
+        source_box.grid_remove()
+        source_box.set("")
         files_box.config(state="disabled")
         fort_box.delete(0,"end")
         threading.Thread(target=copy_context().run,args=(process,files),daemon=True).start()
@@ -1360,7 +1509,7 @@ def gui(initial_files=()):
     export=ttk.Button(row,text=tr('导出当前报告'),command=export_report,state="disabled")
     export.pack(side="left")
     open_folder.pack(side="left",padx=10)
-    ttk.Button(row,text=tr('字段说明'),command=lambda:messagebox.showinfo(tr('回放字段说明'),tr(FIELD_HELP))).pack(side="left")
+    ttk.Button(row,text=tr('字段说明'),command=lambda:messagebox.showinfo(tr('回放字段说明'),field_help(active['match']['format_version'] if active else None))).pack(side="left")
     ttk.Button(row,text=tr('单次开火复核'),command=open_shot_review).pack(side="left",padx=8)
     language_button=ttk.Button(row,text="English" if language.get()=="zh" else "简体中文",command=switch_language)
     language_button.pack(side="left")
@@ -1381,6 +1530,7 @@ def main(argv=None):
     parser.add_argument("--md-events",type=int)
     parser.add_argument("--fort",type=int,action="append",help="include this fort team ID; repeat to select multiple")
     parser.add_argument("--event",choices=GROUPS,action="append",help="include this event group; repeat to select multiple")
+    parser.add_argument("--script-source", help="show only 1.40 script events with this exact recorded source label")
     parser.add_argument("--max-events",type=int)
     parser.add_argument("--max-cursors",type=int)
     parser.add_argument("--shot",type=int,help="review a numbered firing command; numbering is global within the replay")
@@ -1390,7 +1540,10 @@ def main(argv=None):
     language.set(args.lang)
     if args.fort and min(args.fort)<=0:
         parser.error("--fort requires a positive team ID")
-    if (args.fort or args.event) and not args.files:
+    if args.script_source is not None and (args.shot is not None or args.max_events is not None or
+                                            (args.event and set(args.event)!={"script"})):
+        parser.error("--script-source requires a full script event scan without --shot or --max-events")
+    if (args.fort or args.event or args.script_source is not None) and not args.files:
         parser.error("filters require at least one replay")
     if args.projectile_catalog and len(args.files)!=1:
         parser.error("--projectile-catalog requires exactly one replay")
@@ -1419,7 +1572,7 @@ def main(argv=None):
                     raise FormatError(tr('所选范围内没有第 {0} 条开火指令。', args.shot))
                 md,js=save_shot(shot_review(a,args.shot,shot,args.shot_window),args.out)
             else:
-                scoped=filter_report(a,set(args.fort) if args.fort else None,set(args.event) if args.event else None)
+                scoped=filter_report(a,set(args.fort) if args.fort else None,set(args.event) if args.event else None,args.script_source)
                 md,js,_=save_reports(scoped,args.out,args.md_events)
             print(f"{md}\n{js}")
             if a["integrity"]["warnings"]:
