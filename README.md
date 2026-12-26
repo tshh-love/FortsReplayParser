@@ -10,6 +10,16 @@ Download `FortsReplayParser-Windows-x64.zip` from [Releases](../../releases/late
 
 The parser reads replay files without running the game or executing recorded Lua. It supports Forts v1.38.2 (format 1383), v1.39.0 (format 1390) and v1.40.0 (format 1400). Live cursor data is available only if the replay contains it. A firing command may spawn multiple projectiles, and snapshots can miss short-lived projectiles. A script sender or checksum alone cannot establish whether a player cheated. Reports can include player display names.
 
+## Log translator
+
+Version 1.2.0 adds a **Log translator** tab beside the replay parser. Open a text log, paste clipboard text, or reload a file after the game writes more lines. The offline rules translate common English messages into Chinese in either UI language.
+
+- Search either language, filter by level or topic, and select a row to read the full text. The preview shows 500 lines per page. Export includes every matching page in TXT and JSON. Reset the filters to export all lines.
+- Use **Find current replay** to clear filters and jump to the last save line matching the filename selected on the replay tab. This locates a log line, not a simulation frame.
+- Unknown messages retain the original text. Severity and topics are inferred. Warnings about possible desyncs and errors opening old desync files do not establish a current desync.
+- Common long IDs and IPv4 addresses are masked by default. Names, chat, paths and other personal details may still be visible. Review reports before sharing.
+- Run `FortsReplayParser.exe --log "D:\Forts\log.txt" --log-level error --log-search "connection" -o ".\reports"`. Repeat `--log` for multiple logs. Omit filters to export every line. Use `--log-unmasked` for original values.
+
 ## Script sources and timing in Forts 1.40
 
 Parser 1.1.0 reads format 1400. Open a 1.40 replay containing script events and choose a **Script source**. The event list switches to scripts. Fort filters still apply. **All sources** keeps the script category selected. Use **Select all** in the event list to return to all categories.

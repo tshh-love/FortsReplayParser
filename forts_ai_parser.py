@@ -14,7 +14,7 @@ import sys
 from replay_i18n import language, tr
 
 MIB = 1 << 20
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 VERSIONS = {1383: "1.38.2", 1390: "1.39.0", 1400: "1.40.0"}
 SCHEMA = "forts-ai-replay/1"
 COMMANDS = {
@@ -1210,7 +1210,10 @@ def save_shot(a, out):
             return md,js
         index += 1
 
-def gui(initial_files=()):
+def gui(initial_files=(), log_session=None):
+    from forts_log_ui import log_tab
+    if log_session is None:
+        log_session = {}
     import queue
     import threading
     import tkinter as tk
@@ -1218,10 +1221,12 @@ def gui(initial_files=()):
     from tkinter import filedialog, messagebox, ttk
     root = tk.Tk()
     root.title(tr('Forts 录像解析器') + ' ' + APP_VERSION)
-    root.geometry("1050x780")
+    root.geometry("1100x800")
     root.minsize(690,535)
-    base = ttk.Frame(root,padding=20)
-    base.pack(fill="both",expand=True)
+    tabs = ttk.Notebook(root)
+    tabs.pack(fill="both",expand=True)
+    base = ttk.Frame(tabs,padding=16)
+    tabs.add(base,text="  Replay parser  " if language.get()=="en" else "  录像解析  ")
     ttk.Label(base,text=tr('Forts 录像解析器'),font=("Microsoft YaHei UI",18,"bold")).pack(anchor="w")
     ttk.Label(base,text=tr('选择录像后，点击各项可勾选或取消；要塞与事件可以组合筛选。')).pack(anchor="w",pady=(4,14))
     row=ttk.Frame(base)
@@ -1516,6 +1521,7 @@ def gui(initial_files=()):
     files_box.bind("<<ComboboxSelected>>",update_forts)
     fort_box.bind("<<ListboxSelect>>",update_report)
     event_box.bind("<<ListboxSelect>>",update_report)
+    log_tab(tabs, lambda:active["file"] if active else None, log_session)
     if selected_files:
         root.after_idle(lambda:load_files(selected_files))
     root.mainloop()
@@ -1536,7 +1542,15 @@ def main(argv=None):
     parser.add_argument("--shot",type=int,help="review a numbered firing command; numbering is global within the replay")
     parser.add_argument("--shot-window",type=float,default=20.0,help="seconds of context after the command (default: 20)")
     parser.add_argument("--projectile-catalog",type=Path,help="projectile catalog exported with data_dump while playing this replay")
+    parser.add_argument("--log", action="append", type=Path, default=[], help="translate a Forts text log to Chinese TXT and JSON; repeat for multiple logs")
+    parser.add_argument("--log-search", default="", help="filter log text and translation")
+    parser.add_argument("--log-level", choices=("error","warning","info","chat","unknown","blank"))
+    parser.add_argument("--log-unmasked", action="store_true", help="include original IDs and addresses in log output")
     args=parser.parse_args(argv)
+    logs = args.log + [p for p in args.files if p.suffix.lower() in (".txt",".log",".dat")]
+    args.files = [p for p in args.files if p.suffix.lower() not in (".txt",".log",".dat")]
+    if not logs and (args.log_level or args.log_search or args.log_unmasked):
+        parser.error("log options require a log file")
     language.set(args.lang)
     if args.fort and min(args.fort)<=0:
         parser.error("--fort requires a positive team ID")
@@ -1552,15 +1566,27 @@ def main(argv=None):
     if ((args.md_events is not None and args.md_events<1)
             or any(n is not None and n<0 for n in (args.max_events,args.max_cursors))):
         parser.error("--md-events must be positive; --max-events and --max-cursors must be non-negative")
-    if not args.files:
+    if not args.files and not logs:
         selected_files = ()
+        log_session = {}
         while True:
-            next_language, selected_files = gui(selected_files)
+            next_language, selected_files = gui(selected_files, log_session)
             if next_language is None:
                 break
             language.set(next_language)
         return 0
     failed = False
+    if logs:
+        from forts_log import analyze_log, read_log, save_log, select_rows
+        for path in logs:
+            try:
+                text, encoding = read_log(path)
+                a = analyze_log(text, path, encoding, mask=not args.log_unmasked)
+                rows = select_rows(a["rows"], level=args.log_level, query=args.log_search)
+                print(*save_log(a,args.out,rows),sep="\n")
+            except (OSError,ValueError) as exc:
+                print(f"{path.name}: {exc}",file=sys.stderr)
+                failed = True
     for path in args.files:
         try:
             a=analyze(path,args.max_events,args.max_cursors)
