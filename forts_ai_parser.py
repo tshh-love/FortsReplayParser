@@ -14,7 +14,7 @@ import sys
 from replay_i18n import language, tr
 
 MIB = 1 << 20
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 VERSIONS = {1383: "1.38.2", 1390: "1.39.0", 1400: "1.40.0"}
 SCHEMA = "forts-ai-replay/1"
 COMMANDS = {
@@ -188,10 +188,19 @@ def header(b, v):
         name = r.take(32).decode("utf-16-le", "replace").split("\0")[0]
         r.take(53)
         trailing_team = r.read("i")
-        # A recording spectator may have a different, positive trailing team.
-        if trailing_team not in (-3, pteam) and not (v == 1400 and pteam == -3 and trailing_team > 0):
-            raise FormatError("bad player entry")
-        players.append(dict(id=pid, slot=slot, team=pteam, side=pteam % 100 if pteam > 0 else None, name=name, recorder=pid == recorder))
+        player = dict(id=pid, slot=slot, team=pteam, side=pteam % 100 if pteam > 0 else None,
+                      name=name, recorder=pid == recorder)
+        if trailing_team not in (-3, pteam):
+            # Mid-match headers can store a side and a different fort in the
+            # same row. The final field can also be stale or zero (vacant).
+            spectator = pteam == -3 and trailing_team > 0
+            side_and_fort = pteam in (1, 2) and trailing_team >= 101 and trailing_team % 100 in (1, 2)
+            if v not in (1390, 1400) or not (trailing_team == 0 or spectator or side_and_fort):
+                raise FormatError(tr('玩家记录异常，槽位 {0}，队伍字段 {1} 和 {2}。', slot,pteam,trailing_team))
+            player.update(header_team=pteam, trailing_team=trailing_team)
+            if pteam in (1, 2):
+                player["team_basis"] = "side_only"
+        players.append(player)
     r.mark(0xa1a1a1a1)
     r.take(8)
     ai = []
@@ -216,7 +225,7 @@ def header(b, v):
             break
     frames = get(b, 5)
     timing = {}
-    if v == 1400:
+    if v == 1400 or (v == 1390 and get(b,9) > 2):
         start = get(b, 9)
         if start > frames:
             raise FormatError("invalid replay frame range")
@@ -489,16 +498,18 @@ def decode(f, match, filename, max_events, max_cursors):
     complete = True
     devices, previous, device_types = {}, None, {}
     seen_sync, last_fire = 0, None
+    # Mid-match 1390 recordings share the 1400 tick-pair layout after alignment.
+    track_ticks = v == 1400 or (v == 1390 and "start_frame" in match)
     last_boundary = last_sync = None
     sync_gaps = 0
     snapshot_errors = Counter()
     message_digests = Counter()
     changes_total, state_total = 0, 0
     initial_team = {p["id"]:p["team"] for p in match["players"]}
-    slot_team = initial_team.copy()
+    slot_team = {p["id"]:p["team"] for p in match["players"] if p.get("team_basis") != "side_only"}
     slots = {p["slot"]:p["id"] for p in match["players"]}
     roster = {p["id"]:p for p in match["players"]}
-    forts = {t for t in initial_team.values() if t>0} | {p["team"] for p in match["ai"] if p["team"]>0}
+    forts = {t for t in slot_team.values() if t>0} | {p["team"] for p in match["ai"] if p["team"]>0}
     occupants = {}
     nodes = {}
     fort_counts, fort_cursors, fort_changes = {}, {}, Counter()
@@ -507,7 +518,7 @@ def decode(f, match, filename, max_events, max_cursors):
         if fort and fort > 0 and pid in roster and initial_team[pid] > 0:
             occupants.setdefault(fort,set()).add(pid)
 
-    for pid, team in initial_team.items():
+    for pid, team in slot_team.items():
         remember(team,pid)
 
     def actor_fort(pid):
@@ -578,15 +589,15 @@ def decode(f, match, filename, max_events, max_cursors):
                                      "match" if p[1:17]==hashlib.md5(p[17:]).digest() else "mismatch")
                     message_digests[digest_status] += 1
                 try:
-                    if v == 1400 and t == 0xc2:
-                        if len(raw) != 20:
+                    if track_ticks and t == 0xc2:
+                        if len(p) != 28 or p[17] != t:
                             raise FormatError("invalid tick boundary")
-                        last_boundary = get(raw,16)
+                        last_boundary = get(p,24)
                     elif t == 0xc0+delta:
                         if len(p) != 164 or p[17] != t:
                             raise FormatError("invalid sync")
                         frame = get(p,24)
-                        if v == 1400:
+                        if track_ticks:
                             expected = last_sync+2 if last_sync is not None else (match["start_frame"]+1)//2*2
                             if frame != expected:
                                 sync_gaps += 1
@@ -599,12 +610,12 @@ def decode(f, match, filename, max_events, max_cursors):
                     elif t == 0xe1+delta:
                         snapshot_count += 1
                         try:
-                            snap_frame = get(raw,28) if v == 1400 else max(frame,1)
-                            if v == 1400 and not match["start_frame"] <= snap_frame <= match["frames"]:
+                            snap_frame = get(p,36) if "start_frame" in match else max(frame,1)
+                            if "start_frame" in match and not match["start_frame"] <= snap_frame <= match["frames"]:
                                 raise FormatError("snapshot outside recording")
                             snap_time = dict(frame=snap_frame, seconds=snap_frame/25)
                             state, winner, end, sightings = snapshot(p,v)
-                            if v == 1400 and frame < 0:
+                            if "start_frame" in match and frame < 0:
                                 frame = snap_frame
                         except (FormatError, struct.error) as exc:
                             snapshot_errors[tr('状态快照')] += 1
@@ -620,6 +631,15 @@ def decode(f, match, filename, max_events, max_cursors):
                         for sl in state["players"]:
                             if (pid := slots.get(sl["slot"])) is not None:
                                 slot_team[pid] = sl["team"]
+                                # Only resolve the starting fort from the first snapshot.
+                                # Later assignments affect subsequent events only.
+                                player = roster[pid]
+                                if (snapshot_count == 1 and player.get("team_basis") == "side_only"
+                                        and sl["team"] > 0 and sl["team"] % 100 == player["side"]):
+                                    player.update(team=sl["team"], team_basis="first_snapshot")
+                                    if player["recorder"]:
+                                        match["header_recorder_team"] = match["recorder_team"]
+                                        match["recorder_team"] = sl["team"]
                                 if sl["team"]>0:
                                     forts.add(sl["team"])
                                     remember(sl["team"],pid)
@@ -741,14 +761,14 @@ def decode(f, match, filename, max_events, max_cursors):
         complete = False
         warnings.append(tr('录像读取中途停止：{0}', exc))
     coverage = {}
-    if v == 1400:
+    if track_ticks:
         coverage = dict(last_tick_boundary=last_boundary, last_sync_frame=last_sync,
                         sync_discontinuities=sync_gaps)
         if sync_gaps:
             complete = False
             warnings.append(tr('同步帧序列有 {0} 处间隔异常。', sync_gaps))
     # A final tick may be announced without a checksum for that exact frame.
-    at_boundary = (v == 1400 and last_boundary == match["frames"] and
+    at_boundary = (track_ticks and last_boundary == match["frames"] and
                    last_sync == last_boundary-2 and types["0xc2"] == seen_sync)
     if not seen_sync or (frame not in (match["frames"],match["frames"]-1) and not at_boundary):
         complete = False
@@ -892,7 +912,7 @@ def render(a, limit=None):
     mode = tr('排位') if m["ranked"] else tr('沙盒') if m["sandbox"] else tr('人机对局') if len(m["players"])==1 and m["ai"] else tr('多人') if m["multiplayer"] else tr('单人')
     status = {"recorded":tr('已记录'), "not_recorded":tr('未记录'), "unknown":tr('无法确认'), "filtered_out":tr('已筛除')}[cur["status"]]
     modern = m["format_version"] == 1400
-    if modern:
+    if "start_frame" in m:
         info = tr('- 地图 {0}，模式 {1}，版本 {2}，录像范围 {3} 至 {4}，跨度 {5:.2f} 秒。',
                   safe_text(map_name), mode, m["game_version"], time_label(m["start_seconds"]),
                   time_label(m["seconds"]), m["recorded_seconds"])
@@ -902,7 +922,7 @@ def render(a, limit=None):
              tr('- 光标：{0}，共 {1} 条位置记录。', status, cur['count']),
              tr('- 状态快照：成功读取 {0}/{1} 份。', a['decoded_snapshot_count'], integrity['snapshot_count']),
              tr('- 回放数据：') + (tr('已读到预期末帧。') if integrity["complete"] else tr('读取不完整。'))]
-    if modern:
+    if "last_sync_frame" in integrity:
         lines.append(tr('- 最后同步帧 {0}，最后记录的帧边界 {1}，文件头结束帧 {2}。',
                         integrity["last_sync_frame"], integrity["last_tick_boundary"], m["frames"]))
     scope = a.get("filters",{})
@@ -924,6 +944,10 @@ def render(a, limit=None):
         label = f"P{p['id']}"
         players[p["id"]] = label
         team = tr('第 {0} 方（队伍 {1}）', p['side'], p['team']) if p["side"] else tr('观战')
+        if p.get("team_basis") == "first_snapshot":
+            team = tr('第 {0} 方（首份快照中的要塞 {1}）', p['side'], p['team'])
+        elif p.get("team_basis") == "side_only":
+            team = tr('第 {0} 方（起始要塞未确认）', p['side'])
         lines += [tr('- {0}：{1}，{2}。', label, safe_text(p['name']) or tr('未记录名字'), team)]
     for bot in m["ai"]:
         lines += [tr('- 电脑：第 {0} 方（队伍 {1}）。', bot['side'], bot['team'])]

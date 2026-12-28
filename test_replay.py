@@ -86,5 +86,67 @@ class Replay1400(unittest.TestCase):
         self.assertEqual((event["x"],event["y"],event["fort_team"]), (5,7,101))
 
 
+def player_header(version, team, tail, marker=0xa1a1a1a1):
+    data = bytearray(0x586)
+    struct.pack_into("<IBII", data, 0, version, 0, 18862, 18859)
+    data.extend(struct.pack("<3I", 0, 0, 0))  # No options, empty map and preview
+    data.extend(struct.pack("<IIBBBIIi", 0, 0, 0, 1, 0, 1, 4, team))
+    if version == 1400:
+        data.extend(bytes(8))
+    data.extend(struct.pack("<IIIi32s53xi", 1, 3, 4, team, "P4".encode("utf-16-le"), tail))
+    data.extend(struct.pack("<I12x", marker))
+    return app.header(bytes(data), version)
+
+
+class PlayerEntryTests(unittest.TestCase):
+    def decode_join(self, version, side, tail, slot_team):
+        match = player_header(version, side, tail)
+        def message(code, body, sender=0):
+            if version == 1390:
+                return struct.pack("<B16xB2xI", code, code, sender) + body
+            return record(code, body, sender)
+        snap = bytearray(3200)
+        struct.pack_into("<I", snap, 36-24, 18859)
+        struct.pack_into("<i", snap, 1652-24+4*3, slot_team)
+        snap.extend(struct.pack("<I",9)+b"data = {}")
+        messages = [
+            message(0xe5, bytes(snap)),
+            message(0xc2, struct.pack("<I",18862)),
+            message(0xc4, struct.pack("<I17Q",18860,*range(17))),
+            message(0x98, struct.pack("<IffB",4,0,1,0),4),
+        ]
+        block = b"".join(struct.pack("<II",0xabababab,len(m))+m for m in messages)
+        with patch.object(app,"replay_blocks",return_value=[block]), \
+                patch.object(app,"world_items",return_value=({}, {}, [])):
+            return app.decode(None,match,"join.fwr",None,None)
+
+    def test_resolve_side_from_slot_in_first_snapshot(self):
+        for version in (1390,1400):
+            for side, tail, actual in ((1,201,201),(2,201,202)):
+                with self.subTest(version=version,side=side):
+                    a = self.decode_join(version,side,tail,actual)
+                    self.assertTrue(a["integrity"]["complete"])
+                    self.assertEqual(a["snapshots"][0]["frame"],18859)
+                    p = a["match"]["players"][0]
+                    self.assertEqual((p["team"],p["header_team"],p["trailing_team"]),(actual,side,tail))
+                    self.assertEqual(a["match"]["recorder_team"],actual)
+                    self.assertEqual([f["team"] for f in a["forts"]],[actual])
+                    self.assertEqual(app.filter_report(a,{actual})["cursor"]["count"],1)
+
+    def test_no_phantom_fort_for_unresolved_slot_or_spectator(self):
+        for team,tail,slot in ((1,201,0),(-3,0,0),(-3,402,-3)):
+            a = self.decode_join(1400,team,tail,slot)
+            self.assertEqual(a["forts"],[])
+            self.assertIsNone(a["cursor"]["positions"][0]["fort_team"])
+        self.assertEqual(player_header(1400,301,0)["players"][0]["team"],301)
+
+    def test_bad_row_and_boundary_still_rejected(self):
+        for version in (1390,1400):
+            with self.assertRaises(app.FormatError):
+                player_header(version,1,-12345)
+            with self.assertRaises(app.FormatError):
+                player_header(version,1,201,marker=0)
+
+
 if __name__ == "__main__":
     unittest.main()

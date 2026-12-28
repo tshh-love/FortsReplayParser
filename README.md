@@ -10,6 +10,8 @@ Download `FortsReplayParser-Windows-x64.zip` from [Releases](../../releases/late
 
 The parser reads replay files without running the game or executing recorded Lua. It supports Forts v1.38.2 (format 1383), v1.39.0 (format 1390) and v1.40.0 (format 1400). Live cursor data is available only if the replay contains it. A firing command may spawn multiple projectiles, and snapshots can miss short-lived projectiles. A script sender or checksum alone cannot establish whether a player cheated. Reports can include player display names.
 
+**1.2.1** fixes the `bad player entry` error in Forts 1.39 and 1.40 replays. When a header gives a side and a separate fort ID, the parser checks the first snapshot for the player’s slot. If the slot is empty, the initial fort remains unconfirmed.
+
 ## Log translator
 
 Version 1.2.0 adds a **Log translator** tab beside the replay parser. Open a text log, paste clipboard text, or reload a file after the game writes more lines. The offline rules translate common English messages into Chinese in either UI language.

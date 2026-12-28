@@ -13,6 +13,9 @@ def tr(message, *values):
 
 
 ENGLISH = {
+    '玩家记录异常，槽位 {0}，队伍字段 {1} 和 {2}。': 'Invalid player record in slot {0} with team fields {1} and {2}.',
+    '第 {0} 方（首份快照中的要塞 {1}）': 'Side {0} (fort {1} in the first snapshot)',
+    '第 {0} 方（起始要塞未确认）': 'Side {0} (starting fort unconfirmed)',
     '脚本来源': 'Script source',
     '全部来源': 'All sources',
     '按来源筛选需要 1.40 录像。': 'Source filtering requires a 1.40 replay.',
